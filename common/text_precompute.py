@@ -253,6 +253,11 @@ class TextEmbeddingsPrecompute(FeaturesPrecompute):
         """The sampler asks model.extract_embeddings for its captions: answer from the disk."""
         device = self.accelerator.device
         cache_dir = self.cache_dir
+        lru_maxsize = max(256, int(getattr(self.params, 'cache_size', None) or 4096))
+
+        @functools.lru_cache(maxsize=lru_maxsize)
+        def _load_cached(path):
+            return load_embedding(path, device=None)
 
         def lookup(captions):
             embeddings = []
@@ -261,7 +266,7 @@ class TextEmbeddingsPrecompute(FeaturesPrecompute):
                 if not os.path.exists(path):
                     raise KeyError(f'no precomputed text embedding for the caption {caption!r} in {cache_dir}: '
                                    f'the dataset changed, set text_embeddings_force to encode it again')
-                embeddings.append(load_embedding(path, device=device))
+                embeddings.append(_load_cached(path).to(device, non_blocking=True))
             return embeddings
 
         self.model.extract_embeddings = lookup

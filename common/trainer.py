@@ -43,11 +43,18 @@ class Model:
         # holding it reserved. Set before anything touches cuda, and overridable from the outside.
         os.environ.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True')
 
+        # Enable TF32 for residual FP32 matmuls/convs (embedders, VAE, etc.) on Ampere/Ada+ GPUs.
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+
         self.accelerator = Accelerator(
             gradient_accumulation_steps=params.gradient_accumulation_steps,
             kwargs_handlers=[
                 InitProcessGroupKwargs(timeout=timedelta(seconds=3600)),
-                DistributedDataParallelKwargs(find_unused_parameters=True),
+                DistributedDataParallelKwargs(
+                    find_unused_parameters=bool(params.train_lw_controlnet),
+                    gradient_as_bucket_view=True,
+                ),
             ],
         )
 
@@ -433,6 +440,7 @@ class Model:
         # it will never step
         params_to_optimizer = [parameter for parameter in self.model.parameters()
                                if parameter.requires_grad]
+        self._trainable_params = params_to_optimizer
 
         if self.params.optimizer is not None:
             self.optimizer = self._build_optimizer(params_to_optimizer)
@@ -826,7 +834,7 @@ class Model:
                     if self.accelerator.sync_gradients:
                         if self.params.offload_to_cpu:
                             self.average_gradients()
-                        self.accelerator.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
+                        self.accelerator.clip_grad_norm_(self._trainable_params, max_norm=1.0)
                         self.optimizer.step()
 
                         if self.ema_model is not None:

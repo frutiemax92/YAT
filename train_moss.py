@@ -1,6 +1,7 @@
 import argparse
 import random
 import torch
+import torch.nn.functional as F
 import tqdm
 from torchvision.transforms import PILToTensor
 from diffusers import AutoencoderKLFlux2, BitsAndBytesConfig
@@ -30,40 +31,91 @@ SKIP_4BIT_MODULES = [
 ]
 
 
-def enable_block_checkpointing(blocks, use_reentrant):
-    """Gradient checkpointing for the main blocks of MOSSImageTransformer.
+@torch.compile(dynamic=True)
+def _fused_situ(hidden, gate):
+    return (4.0 * torch.tanh(gate / 4.0) * torch.sigmoid(gate)) * (25.0 * torch.tanh(hidden / 25.0))
+
+
+@torch.compile(dynamic=True)
+def _fused_rotate(x, sin_full, cos_full):
+    a, b = x.chunk(2, -1)
+    return x * cos_full + torch.cat((-b, a), -1) * sin_full
+
+
+_ROPE_CACHE = {}
+
+
+def _unpack_rope(rope):
+    """Expand (1, S, head_dim) rope into (sin_full, cos_full) once per forward instead of 84x."""
+    key = (rope.device, rope.data_ptr(), rope.shape, rope.dtype)
+    cached = _ROPE_CACHE.get(rope.device)
+    if cached is not None and cached[0] == key:
+        return cached[1], cached[2]
+    sin, cos = rope.chunk(2, -1)
+    sin_full = torch.cat((sin, sin), -1).unsqueeze(-2).contiguous()
+    cos_full = torch.cat((cos, cos), -1).unsqueeze(-2).contiguous()
+    # Keep a reference to `rope` so its data_ptr cannot be reused while cached
+    _ROPE_CACHE[rope.device] = (key, sin_full, cos_full, rope)
+    return sin_full, cos_full
+
+
+def _fast_attention(q, k, v, rope, heads):
+    shape = (*q.shape[:2], heads, q.shape[-1] // heads)
+    sin_full, cos_full = _unpack_rope(rope)
+    q = _fused_rotate(q.reshape(shape), sin_full, cos_full).transpose(1, 2)
+    k = _fused_rotate(k.reshape(shape), sin_full, cos_full).transpose(1, 2)
+    v = v.reshape(shape).transpose(1, 2)
+    return F.scaled_dot_product_attention(q.to(v.dtype), k.to(v.dtype), v).transpose(1, 2).flatten(2)
+
+
+def _optimize_rmsnorm(module):
+    """Replace MOSS's unfused _RMSNorm.forward with PyTorch's fused F.rms_norm kernel."""
+    for sub in module.modules():
+        if type(sub).__name__ == '_RMSNorm':
+            def _fast_rmsnorm_forward(self, x):
+                w = self.weight if self.weight.dtype == x.dtype else self.weight.to(x.dtype)
+                return F.rms_norm(x, (x.shape[-1],), w, 1e-6)
+            type(sub).forward = _fast_rmsnorm_forward
+            break
+
+
+def enable_block_checkpointing(blocks, use_reentrant, checkpoint_predicate=None):
+    """Gradient checkpointing + fused ops for the main blocks of MOSSImageTransformer.
 
     The remote model has no gradient checkpointing support of its own, and its block cannot run with a
     quantized query projection, so the block's forward is replaced too. The call of the block is what
     gets checkpointed, `__call__` and not `forward`, so that the hooks of the cpu offload fire again
     when the backward replays the block.
     """
-    for block in blocks:
-        helpers = type(block).forward.__globals__
+    base_cls = type(blocks[0])
 
-        class CheckpointedBlock(type(block)):
-            def forward(self, x, rope, modulation):
-                # the original reads the dtype of the activations from the weight of the query projection,
-                # which is uint8 once it is quantized: take it from the activations instead
-                shift_a, scale_a, gate_a, shift_f, scale_f, gate_f = modulation.unbind(1)
-                dtype = x.dtype
-                y = (self.norm1(x) * (1 + scale_a[:, None]) + shift_a[:, None]).to(dtype)
-                q = self.q_norm(self.proj['q'](y).unflatten(-1, (self.heads, -1))).flatten(2)
-                k = self.k_norm(self.proj['k'](y).unflatten(-1, (self.heads, -1))).flatten(2)
-                x = x + self.proj['o'](helpers['_attention'](q, k, self.proj['v'](y), rope, self.heads)) * gate_a[:, None]
-                y = self.norm2(x) * (1 + scale_f[:, None]) + shift_f[:, None]
-                hidden, gate = self.proj['ffn_up_gate'](y.to(dtype)).chunk(2, -1)
-                return x + self.proj['ffn_down'](helpers['_situ'](hidden, gate)) * gate_f[:, None]
+    class FastBlock(base_cls):
+        def forward(self, x, rope, modulation):
+            # the original reads the dtype of the activations from the weight of the query projection,
+            # which is uint8 once it is quantized: take it from the activations instead
+            shift_a, scale_a, gate_a, shift_f, scale_f, gate_f = modulation.unbind(1)
+            dtype = x.dtype
+            y = (self.norm1(x) * (1 + scale_a[:, None]) + shift_a[:, None]).to(dtype)
+            q = self.q_norm(self.proj['q'](y).unflatten(-1, (self.heads, -1))).flatten(2)
+            k = self.k_norm(self.proj['k'](y).unflatten(-1, (self.heads, -1))).flatten(2)
+            x = x + self.proj['o'](_fast_attention(q, k, self.proj['v'](y), rope, self.heads)) * gate_a[:, None]
+            y = self.norm2(x) * (1 + scale_f[:, None]) + shift_f[:, None]
+            hidden, gate = self.proj['ffn_up_gate'](y.to(dtype)).chunk(2, -1)
+            return x + self.proj['ffn_down'](_fused_situ(hidden, gate)) * gate_f[:, None]
 
-            def __call__(self, x, *args):
-                if not torch.is_grad_enabled():
-                    return super().__call__(x, *args)
-                # the reentrant variant needs an input that requires grad, or nothing downstream of the block
-                # does either: the activations come out of frozen embedders when only an adapter trains
-                if use_reentrant and not x.requires_grad:
-                    x.requires_grad_(True)
-                return torch.utils.checkpoint.checkpoint(super().__call__, x, *args, use_reentrant=use_reentrant)
-        block.__class__ = CheckpointedBlock
+    class CheckpointedBlock(FastBlock):
+        def __call__(self, x, *args):
+            if not torch.is_grad_enabled():
+                return super().__call__(x, *args)
+            # the reentrant variant needs an input that requires grad, or nothing downstream of the block
+            # does either: the activations come out of frozen embedders when only an adapter trains
+            if use_reentrant and not x.requires_grad:
+                x.requires_grad_(True)
+            return torch.utils.checkpoint.checkpoint(super().__call__, x, *args, use_reentrant=use_reentrant)
+
+    for idx, block in enumerate(blocks):
+        should_ckpt = True if checkpoint_predicate is None else checkpoint_predicate(idx)
+        block.__class__ = CheckpointedBlock if should_ckpt else FastBlock
 
 
 class MossImageModel(Model):
@@ -144,8 +196,8 @@ class MossImageModel(Model):
 
         # the flux 2 vae normalizes its patchified latents with the statistics of its batch norm
         vae = self.pipe.vae
-        self.latents_bn_mean = vae.bn.running_mean.view(1, -1, 1, 1).float()
-        self.latents_bn_std = torch.sqrt(vae.bn.running_var.view(1, -1, 1, 1).float() + vae.config.batch_norm_eps)
+        self.latents_bn_mean = vae.bn.running_mean.view(1, -1, 1, 1).float().to(device)
+        self.latents_bn_std = torch.sqrt(vae.bn.running_var.view(1, -1, 1, 1).float() + vae.config.batch_norm_eps).to(device)
         if self.pipe.text_encoder != None:
             self.pipe.text_encoder.train(False)
 
@@ -156,7 +208,17 @@ class MossImageModel(Model):
         # transformer works on a grid 16x smaller than the image
         self.latent_patch_size = 2
 
+        total_vram_gb = torch.cuda.get_device_properties(self.accelerator.process_index).total_memory / (1024 ** 3)
+        self._use_vae_tiling = not (
+            not params.offload_to_cpu
+            and params.lora_base_model_4bit
+            and int(params.vae_max_batch_size or 1) == 1
+            and total_vram_gb >= 11.0
+        )
+        self._vae_tiling_configured = False
+
         self.model = self.pipe.transformer
+        _optimize_rmsnorm(self.model)
         if params.offload_to_cpu:
             # bitsandbytes keeps the dequantization input of every 4 bit layer on the autograd context. With
             # the non reentrant checkpointing the forward builds a graph anyway, so each offloaded block's
@@ -164,7 +226,13 @@ class MossImageModel(Model):
             # reentrant variant runs the forward without a graph and rebuilds one block at a time in the backward.
             enable_block_checkpointing(self.model.layers, use_reentrant=True)
         else:
-            enable_block_checkpointing(self.model.layers, use_reentrant=False)
+            # Leave 1/3 of blocks uncheckpointed only when plenty of VRAM headroom exists (>=20 GB);
+            # on 12 GB GPUs, checkpointing all blocks keeps peak VRAM ~6.5-7 GB with safe margin for long captions.
+            if params.lora_base_model_4bit and int(params.batch_size) == 1 and total_vram_gb >= 20.0:
+                predicate = lambda idx: (idx % 3) != 0
+            else:
+                predicate = None
+            enable_block_checkpointing(self.model.layers, use_reentrant=False, checkpoint_predicate=predicate)
 
     def initialize(self):
         super().initialize()
@@ -182,22 +250,26 @@ class MossImageModel(Model):
 
     def extract_latents(self, images):
         vae = self.pipe.vae
-        vae.to(device=self.accelerator.device)
+        if vae.device != self.accelerator.device:
+            vae.to(device=self.accelerator.device)
 
-        # the 1024px encoder activations don't fit next to the model on the gpu. The default tile of this vae
-        # is 1024px, which never tiles a 1024px image, so use smaller ones
-        vae.enable_tiling()
-        vae.tile_sample_min_size = 512
-        vae.tile_latent_min_size = 512 // 8
+        if not self._vae_tiling_configured:
+            if self._use_vae_tiling:
+                # the 1024px encoder activations don't fit next to an unquantized/offloaded model on the gpu.
+                # The default tile of this vae is 1024px, which never tiles a 1024px image, so use smaller ones
+                vae.enable_tiling()
+                vae.tile_sample_min_size = 512
+                vae.tile_latent_min_size = 512 // 8
+            else:
+                vae.disable_tiling()
+            self._vae_tiling_configured = True
 
         # the weights stay in float32, only the convolutions of the encoder run in bf16
         with torch.autocast('cuda', dtype=torch.bfloat16):
-            latents = vae.encode(images.to(device=self.accelerator.device, dtype=vae.dtype)).latent_dist.mode()
+            latents = vae.encode(images.to(device=self.accelerator.device, dtype=vae.dtype, non_blocking=True)).latent_dist.mode()
         latents = latents.float()
         latents = self.patchify_latents(latents)
-        mean = self.latents_bn_mean.to(latents.device)
-        std = self.latents_bn_std.to(latents.device)
-        return ((latents - mean) / std).to(torch.bfloat16)
+        return ((latents - self.latents_bn_mean) / self.latents_bn_std).to(torch.bfloat16)
 
     def extract_embeddings(self, captions):
         # move text_encoder to cuda if not already done
@@ -272,18 +344,23 @@ class MossImageModel(Model):
 
         # the transformer drops the padded tokens of each sample itself, so the batch is only padded to
         # its longest caption and the mask tells where the text stops
-        max_sequence_length = min(self.max_sequence_length, max(emb.shape[0] for emb in embeddings))
-        padded_embeds = []
-        masks = []
-        for emb in embeddings:
-            emb = emb[:max_sequence_length]
-            padded_embeds.append(torch.nn.functional.pad(emb, pad=(0, 0, 0, max_sequence_length - emb.shape[0])))
-            mask = torch.zeros(max_sequence_length, dtype=torch.bool)
-            mask[:emb.shape[0]] = True
-            masks.append(mask)
+        if len(embeddings) == 1:
+            emb = embeddings[0][:self.max_sequence_length]
+            prompt_embeds = emb.unsqueeze(0).to(device=device, dtype=torch.bfloat16, non_blocking=True)
+            encoder_attention_mask = None
+        else:
+            max_sequence_length = min(self.max_sequence_length, max(emb.shape[0] for emb in embeddings))
+            padded_embeds = []
+            masks = []
+            for emb in embeddings:
+                emb = emb[:max_sequence_length]
+                padded_embeds.append(torch.nn.functional.pad(emb, pad=(0, 0, 0, max_sequence_length - emb.shape[0])))
+                mask = torch.zeros(max_sequence_length, dtype=torch.bool)
+                mask[:emb.shape[0]] = True
+                masks.append(mask)
 
-        encoder_attention_mask = torch.stack(masks).to(device=device)
-        prompt_embeds = torch.stack(padded_embeds).to(device=device, dtype=torch.bfloat16)
+            encoder_attention_mask = torch.stack(masks).to(device=device, non_blocking=True)
+            prompt_embeds = torch.stack(padded_embeds).to(device=device, dtype=torch.bfloat16, non_blocking=True)
 
         # the pipeline samples its noise and integrates in float32, so the noising is done there too
         latents = latents.to(device=device, dtype=torch.float32)

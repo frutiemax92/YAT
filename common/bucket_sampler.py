@@ -17,6 +17,8 @@ from collections import deque
 import io
 from transformers import AutoImageProcessor, AutoModel
 import multiprocessing as mp
+import queue
+import threading
 import time
 import random
 import torch.distributed as dist
@@ -95,6 +97,7 @@ class BucketSampler:
         self.cache_size = cache_size
         self.local_paths = local_paths
         self.bucket_to_yield = torch.tensor([-1])
+        self._transforms = {}
 
         # set while iterating, so the shard downloader can be stopped when we stop consuming batches
         self.download_process = None
@@ -297,19 +300,23 @@ class BucketSampler:
     def ready_batches(self, buckets, keep_leftovers=False):
         """Yield a batch for every bucket that holds batch_size samples on every process.
 
-        The bucket sizes are gathered, so every process has to call this in lockstep. A bucket that
-        filled up past batch_size while waiting for the other processes is emptied once its batch
-        is out, unless keep_leftovers is set: then only the samples of the batch are taken out.
+        The bucket sizes are gathered in a single collective, so every process has to call this in
+        lockstep. A bucket that filled up past batch_size while waiting for the other processes is
+        emptied once its batch is out, unless keep_leftovers is set: then only the samples of the
+        batch are taken out.
         """
-        # this should be deterministic across all processes...
-        for key in buckets.keys():
-            num_samples = torch.tensor(len(buckets[key]), dtype=torch.int64, device=self.accelerator.device)
-            num_samples = self.accelerator.gather(num_samples)
+        keys = list(buckets.keys())
+        if not keys:
+            return
 
-            is_ok = torch.min(num_samples) >= self.batch_size
-            is_ok = bool(is_ok.item())
+        if self.num_processes > 1:
+            counts = torch.tensor([len(buckets[k]) for k in keys], dtype=torch.int64, device=self.accelerator.device)
+            gathered = self.accelerator.gather(counts).view(self.num_processes, len(keys))
+            ready_mask = (gathered.min(dim=0).values >= self.batch_size).cpu().tolist()
+        else:
+            ready_mask = [len(buckets[k]) >= self.batch_size for k in keys]
 
-            #self.accelerator.wait_for_everyone()
+        for key, is_ok in zip(keys, ready_mask):
             if is_ok:
                 # consume batch_size samples for the current bucket
                 closest_ratio = key
@@ -324,8 +331,6 @@ class BucketSampler:
                 # we freeze the vae and text encoder model
                 ratio = self.get_ratio_from_key(closest_ratio)
 
-                gc.collect()
-                torch.cuda.empty_cache()
                 vae_features, embeddings, repa_features = self.extract_features(batch, ratio)
 
                 batch = Batch()
@@ -353,10 +358,54 @@ class BucketSampler:
                 else:
                     buckets[closest_ratio].clear()
 
-                del batch
-                del vae_features
-                del embeddings
-                gc.collect()
+    @staticmethod
+    def _prefetch_iter(iterable, maxsize=8):
+        """Prefetches decoded tar elements in a background thread to overlap I/O + JPEG decode with GPU work."""
+        sentinel = object()
+        buf = queue.Queue(maxsize=maxsize)
+        stop = threading.Event()
+        err = []
+
+        def producer():
+            try:
+                for item in iterable:
+                    while not stop.is_set():
+                        try:
+                            buf.put(item, timeout=0.1)
+                            break
+                        except queue.Full:
+                            continue
+                    if stop.is_set():
+                        break
+            except Exception as exc:
+                err.append(exc)
+            finally:
+                while True:
+                    try:
+                        buf.put(sentinel, timeout=0.1)
+                        break
+                    except queue.Full:
+                        if stop.is_set():
+                            break
+
+        thread = threading.Thread(target=producer, daemon=True)
+        thread.start()
+        try:
+            while True:
+                item = buf.get()
+                if item is sentinel:
+                    if err:
+                        raise err[0]
+                    break
+                yield item
+        finally:
+            stop.set()
+            try:
+                while not buf.empty():
+                    buf.get_nowait()
+            except queue.Empty:
+                pass
+            thread.join(timeout=1.0)
 
     def __iter__(self):
         sync_counter = 0
@@ -387,12 +436,10 @@ class BucketSampler:
             )
             self.begin_shard()
 
-            for elem in dataset:
+            for elem in self._prefetch_iter(dataset):
                 self.process_element(elem)
 
-                self.accelerator.wait_for_everyone()
-
-                # consume all the accumulated samples in the buckets
+                # consume all the accumulated samples in the buckets (ready_batches gathers in lockstep)
                 yield from self.ready_batches(self.buckets, keep_leftovers=self.keep_leftovers)
 
             self.remove_shard(to_remove, local_shard_path)
@@ -434,6 +481,7 @@ class BucketSamplerExtractFeatures(BucketSampler):
         self.model = model
         self.cache_size = cache_size
         self.valid_shards = []
+        self._transforms = {}
 
     def find_closest_ratio(self, ratio):
         """The bucket of an image of aspect ratio `ratio`, at a resolution drawn at random."""
@@ -454,13 +502,18 @@ class BucketSamplerExtractFeatures(BucketSampler):
         repa_features = []
 
         transform = self.get_transform(ratio)
+        pipe = getattr(self.model, 'pipe', None)
+        vae = getattr(pipe, 'vae', None) if pipe is not None else None
+        target_dtype = vae.dtype if vae is not None else torch.bfloat16
         with torch.no_grad():
             imgs = []
             for i in range(0, len(batch[0]), self.vae_max_batch_size):
                 end_index = min(len(batch[0]), i+self.vae_max_batch_size)
                 images = batch[0][i:end_index]
-                images = torch.stack([transform(x) for x in images]).to(dtype=torch.bfloat16, device=self.accelerator.device)
-                imgs.extend(images)
+                images = torch.stack([transform(x) for x in images]).to(
+                    dtype=target_dtype, device=self.accelerator.device, non_blocking=True)
+                if self.use_repa:
+                    imgs.extend(images)
                 features = self.model.extract_latents(images)
                 vae_features.extend(features)
             
@@ -498,14 +551,19 @@ class BucketSamplerExtractFeatures(BucketSampler):
         return torch.stack(vae_features), embeddings, repa_tokens
     
     def get_transform(self, bucket):
-        aspect_ratio = self.model.aspect_ratios[str(bucket)]
-        target_height = int(aspect_ratio[0])
-        target_width = int(aspect_ratio[1])
-        return transforms.Compose([
-            transforms.Resize((target_height, target_width)),
-            transforms.ToTensor(),
-            transforms.Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5)),
-        ])
+        key = str(bucket)
+        transform = self._transforms.get(key)
+        if transform is None:
+            aspect_ratio = self.model.aspect_ratios[key]
+            target_height = int(aspect_ratio[0])
+            target_width = int(aspect_ratio[1])
+            transform = transforms.Compose([
+                transforms.Resize((target_height, target_width)),
+                transforms.ToTensor(),
+                transforms.Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5)),
+            ])
+            self._transforms[key] = transform
+        return transform
 
 class ReferencePairing:
     """Pairs the src/<name> and ref/<name> halves of a lightweight controlnet shard back together.
@@ -883,14 +941,19 @@ class BucketSamplerDreambooth(ReferencePairedSamples, BucketSamplerExtractFeatur
         return res
     
     def get_transform(self, bucket):
-        aspect_ratio = self.model.aspect_ratios[str(bucket)]
-        target_height = int(aspect_ratio[0])
-        target_width = int(aspect_ratio[1])
-        return transforms.Compose([
-            transforms.Resize((target_height, target_width)),
-            transforms.ToTensor(),
-            transforms.Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5)),
-        ])
+        key = str(bucket)
+        transform = self._transforms.get(key)
+        if transform is None:
+            aspect_ratio = self.model.aspect_ratios[key]
+            target_height = int(aspect_ratio[0])
+            target_width = int(aspect_ratio[1])
+            transform = transforms.Compose([
+                transforms.Resize((target_height, target_width)),
+                transforms.ToTensor(),
+                transforms.Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5)),
+            ])
+            self._transforms[key] = transform
+        return transform
     
     def get_unique_ratios(self, dist_valid_buckets):
         # Get unique (is_reg_pass, ratio) pairs row-wise
