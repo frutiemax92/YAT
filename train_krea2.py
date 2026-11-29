@@ -1,8 +1,16 @@
 import argparse
 from diffusers.pipelines.pixart_alpha.pipeline_pixart_alpha import ASPECT_RATIO_512_BIN, ASPECT_RATIO_1024_BIN
 from diffusers import Krea2Transformer2DModel, Krea2Pipeline, FlowMatchEulerDiscreteScheduler, BitsAndBytesConfig
+from diffusers.models.embeddings import apply_rotary_emb
+from diffusers.models.transformers.transformer_krea2 import (
+    Krea2Attention,
+    Krea2AttnProcessor,
+    Krea2RMSNorm,
+    Krea2SwiGLU,
+)
 from diffusers.training_utils import compute_density_for_timestep_sampling
 import torch
+import torch.nn.functional as F
 import tqdm
 from torchvision.transforms import PILToTensor
 from diffusers.utils.torch_utils import randn_tensor
@@ -12,6 +20,84 @@ from common.precompute import precomputed_prompts_available
 from common.features_extractor import FeaturesExtractor
 from common import lw_controlnet
 from diffusers.quantizers import PipelineQuantizationConfig
+
+
+@torch.compile(dynamic=True)
+def _fused_silu_mul(gate, up):
+    return F.silu(gate) * up
+
+
+@torch.compile(dynamic=True)
+def _fused_sigmoid_mul(hidden_states, gate):
+    return hidden_states * torch.sigmoid(gate)
+
+
+class _FastKrea2AttnProcessor(Krea2AttnProcessor):
+    """Uses native FlashAttention + enable_gqa when no padding mask is needed, avoiding repeat_interleave."""
+
+    def __call__(self, attn, hidden_states, attention_mask=None, image_rotary_emb=None):
+        query = attn.to_q(hidden_states).unflatten(-1, (attn.num_heads, attn.head_dim))
+        key = attn.to_k(hidden_states).unflatten(-1, (attn.num_kv_heads, attn.head_dim))
+        value = attn.to_v(hidden_states).unflatten(-1, (attn.num_kv_heads, attn.head_dim))
+        gate = attn.to_gate(hidden_states)
+
+        query = attn.norm_q(query)
+        key = attn.norm_k(key)
+
+        if image_rotary_emb is not None:
+            query = apply_rotary_emb(query, image_rotary_emb, sequence_dim=1)
+            key = apply_rotary_emb(key, image_rotary_emb, sequence_dim=1)
+
+        q = query.transpose(1, 2)
+        k = key.transpose(1, 2)
+        v = value.transpose(1, 2)
+        num_kv_groups = attn.num_heads // attn.num_kv_heads
+
+        if attention_mask is None:
+            hidden_states = F.scaled_dot_product_attention(
+                q, k, v, enable_gqa=(num_kv_groups > 1)
+            ).transpose(1, 2)
+        else:
+            if num_kv_groups > 1:
+                k = k.repeat_interleave(num_kv_groups, dim=1)
+                v = v.repeat_interleave(num_kv_groups, dim=1)
+            hidden_states = F.scaled_dot_product_attention(
+                q, k, v, attn_mask=attention_mask
+            ).transpose(1, 2)
+
+        hidden_states = hidden_states.flatten(2, 3)
+        hidden_states = _fused_sigmoid_mul(hidden_states, gate)
+        return attn.to_out[0](hidden_states)
+
+
+def _optimize_krea2_transformer(transformer):
+    """Patch Krea2RMSNorm, Krea2Attention, and Krea2SwiGLU with fused/fast paths."""
+    if not getattr(Krea2RMSNorm.forward, '_krea2_opt', False):
+        def _fast_rmsnorm_forward(self, hidden_states):
+            weight = (self.weight + 1.0).to(hidden_states.dtype)
+            return F.rms_norm(hidden_states, (self.dim,), weight=weight, eps=self.eps)
+        _fast_rmsnorm_forward._krea2_opt = True
+        Krea2RMSNorm.forward = _fast_rmsnorm_forward
+
+    if not getattr(Krea2SwiGLU.forward, '_krea2_opt', False):
+        def _fast_swiglu_forward(self, hidden_states):
+            return self.down(_fused_silu_mul(self.gate(hidden_states), self.up(hidden_states)))
+        _fast_swiglu_forward._krea2_opt = True
+        Krea2SwiGLU.forward = _fast_swiglu_forward
+
+    if not getattr(Krea2Attention.forward, '_krea2_opt', False):
+        orig_attn_forward = Krea2Attention.forward
+        def _fast_attn_forward(self, hidden_states, attention_mask=None, image_rotary_emb=None, **kwargs):
+            if not kwargs:
+                return self.processor(self, hidden_states, attention_mask, image_rotary_emb)
+            return orig_attn_forward(self, hidden_states, attention_mask, image_rotary_emb, **kwargs)
+        _fast_attn_forward._krea2_opt = True
+        Krea2Attention.forward = _fast_attn_forward
+
+    processor = _FastKrea2AttnProcessor()
+    for module in transformer.modules():
+        if isinstance(module, Krea2Attention):
+            module.processor = processor
 
 class Krea2Model(Model):
     def __init__(self, params : TrainingParameters):
@@ -88,7 +174,23 @@ class Krea2Model(Model):
 
         self.pipe.vae.to(torch.bfloat16)
 
+        device = self.accelerator.device
+        self._latents_mean = torch.tensor(self.pipe.vae.config.latents_mean, device=device, dtype=torch.bfloat16).view(1, -1, 1, 1)
+        self._latents_std = torch.tensor(self.pipe.vae.config.latents_std, device=device, dtype=torch.bfloat16).view(1, -1, 1, 1)
+        self._scheduler_sigmas = self.scheduler.sigmas.to(device=device, dtype=torch.bfloat16)
+        self._scheduler_timesteps = self.scheduler.timesteps.to(device=device)
+
+        total_vram_gb = torch.cuda.get_device_properties(self.accelerator.process_index).total_memory / (1024 ** 3)
+        max_res = max(params.aspect_ratios) if params.aspect_ratios else 1024
+        self._use_vae_tiling = not (
+            max_res <= 768
+            and int(params.vae_max_batch_size or 1) == 1
+            and total_vram_gb >= 11.0
+        )
+        self._vae_tiling_configured = False
+
         self.model = self.pipe.transformer
+        _optimize_krea2_transformer(self.model)
         if params.offload_to_cpu:
             # bitsandbytes keeps the dequantization input of every 4 bit layer on the autograd context. With
             # the non reentrant checkpointing the forward builds a graph anyway, so each offloaded block's
@@ -151,18 +253,22 @@ class Krea2Model(Model):
     def extract_latents(self, images):
         # put the vae on the gpu if it's not already
         vae = self.pipe.vae
-        vae.to(device=self.accelerator.device)
+        if vae.device != self.accelerator.device:
+            vae.to(device=self.accelerator.device)
 
-        # the 1024px encoder activations don't fit next to the model on the gpu without tiling
-        vae.enable_tiling()
+        if not self._vae_tiling_configured:
+            if self._use_vae_tiling:
+                # the 1024px encoder activations don't fit next to the model on the gpu without tiling
+                vae.enable_tiling()
+            else:
+                vae.disable_tiling()
+            self._vae_tiling_configured = True
 
         # the qwen-image vae is a video vae, so images need a frame dimension of 1
-        pixel_values = images.to(device=self.accelerator.device, dtype=vae.dtype).unsqueeze(2)
+        pixel_values = images.to(device=self.accelerator.device, dtype=vae.dtype, non_blocking=True).unsqueeze(2)
         latents = vae.encode(pixel_values).latent_dist.sample()[:, :, 0]
 
-        latents_mean = torch.tensor(vae.config.latents_mean, device=latents.device, dtype=latents.dtype).view(1, -1, 1, 1)
-        latents_std = torch.tensor(vae.config.latents_std, device=latents.device, dtype=latents.dtype).view(1, -1, 1, 1)
-        latents = (latents - latents_mean) / latents_std
+        latents = (latents - self._latents_mean) / self._latents_std
         return latents.to(torch.bfloat16)
 
     def extract_embeddings(self, captions):
@@ -280,27 +386,36 @@ class Krea2Model(Model):
     def optimize(self, ratio, latents, embeddings, repa_tokens, generator: torch.Generator = None):
         params = self.params
         batch_size = params.batch_size
+        device = self.accelerator.device
 
-        max_sequence_length = self.text_sequence_length(embeddings)
+        # When batch_size == 1 (or all captions share the same length), skip padding and pass
+        # encoder_attention_mask=None so FlashAttention-2 + native GQA can run on every block.
+        if len(embeddings) == 1:
+            emb = embeddings[0][:self.max_sequence_length]
+            prompt_embeds = emb.unsqueeze(0).to(device=device, dtype=torch.bfloat16, non_blocking=True)
+            encoder_attention_mask = None
+        else:
+            max_sequence_length = self.text_sequence_length(embeddings)
+            padded_embeds = []
+            masks = []
+            all_valid = True
+            for emb in embeddings:
+                emb = emb[:max_sequence_length]
+                pad_len = max_sequence_length - emb.shape[0]
+                if pad_len > 0:
+                    all_valid = False
+                    padded_emb = torch.nn.functional.pad(emb, pad=(0, 0, 0, 0, 0, pad_len), mode='constant', value=0)
+                else:
+                    padded_emb = emb
+                mask = torch.zeros(max_sequence_length, dtype=torch.bool, device=emb.device)
+                mask[:emb.shape[0]] = True
+                masks.append(mask)
+                padded_embeds.append(padded_emb)
+            prompt_embeds = torch.stack(padded_embeds).to(device=device, dtype=torch.bfloat16, non_blocking=True)
+            encoder_attention_mask = None if all_valid else torch.stack(masks).to(device=device, non_blocking=True)
 
-        # pad the embeds to that sequence length and generate the corresponding mask
-        padded_embeds = []
-        masks = []
-        for emb in embeddings:
-            emb = emb[:max_sequence_length]
-            padded_emb = torch.nn.functional.pad(emb, pad=(0, 0, 0, 0, 0, max_sequence_length - emb.shape[0]), mode='constant', value=0)
-            mask = torch.zeros(max_sequence_length, dtype=torch.bool, device=emb.device)
-            mask[:emb.shape[0]] = True
-            masks.append(mask)
-            padded_embeds.append(padded_emb)
-
-        # Move everything to device and correct dtype
-        encoder_attention_mask = torch.stack(masks).to(device=self.accelerator.device)
-        prompt_embeds = torch.stack(padded_embeds).to(device=self.accelerator.device, dtype=torch.bfloat16)
-        latents = latents.to(device=self.accelerator.device, dtype=torch.bfloat16)
-
-        loss_fn = torch.nn.MSELoss()
-        noise = randn_tensor(latents.shape, device=self.accelerator.device, dtype=torch.bfloat16, generator=generator)
+        latents = latents.to(device=device, dtype=torch.bfloat16, non_blocking=True)
+        noise = randn_tensor(latents.shape, device=device, dtype=torch.bfloat16, generator=generator)
 
         u = compute_density_for_timestep_sampling(
             'logit_normal',
@@ -309,21 +424,10 @@ class Krea2Model(Model):
             logit_std=1.0,
             mode_scale=1.29,
             generator=generator)
-        indices = (u * self.scheduler.config.num_train_timesteps).long()
-        timesteps = self.scheduler.timesteps[indices].to(self.accelerator.device)
+        indices = (u * self.scheduler.config.num_train_timesteps).long().clamp(max=len(self._scheduler_timesteps) - 1)
+        timesteps = self._scheduler_timesteps[indices]
+        sigmas = self._scheduler_sigmas[indices].view(-1, 1, 1, 1)
 
-        def get_sigmas(timesteps, n_dim=4, dtype=torch.float32):
-            sigmas = self.scheduler.sigmas.to(device=self.accelerator.device, dtype=dtype)
-            schedule_timesteps = self.scheduler.timesteps.to(self.accelerator.device)
-            timesteps = timesteps.to(self.accelerator.device)
-            step_indices = [(schedule_timesteps == t).nonzero().item() for t in timesteps]
-
-            sigma = sigmas[step_indices].flatten()
-            while len(sigma.shape) < n_dim:
-                sigma = sigma.unsqueeze(-1)
-            return sigma
-
-        sigmas = get_sigmas(timesteps, latents.ndim, dtype=latents.dtype)
         noisy_model_input = (1.0 - sigmas) * latents + sigmas * noise
         target = noise - latents
 
@@ -338,7 +442,7 @@ class Krea2Model(Model):
 
         grid_height = latent_height // patch_size
         grid_width = latent_width // patch_size
-        position_ids = self.pipe.prepare_position_ids(prompt_embeds.shape[1], grid_height, grid_width, self.accelerator.device)
+        position_ids = self.pipe.prepare_position_ids(prompt_embeds.shape[1], grid_height, grid_width, device)
 
         # flow-matching time in [0, 1], matching the pipeline's own convention
         timestep = (timesteps / self.scheduler.config.num_train_timesteps).to(dtype=packed_noisy_model_input.dtype)
@@ -352,8 +456,7 @@ class Krea2Model(Model):
             encoder_attention_mask=encoder_attention_mask
         ).sample
 
-        loss = loss_fn(noise_pred.float(), packed_target.float())
-        return loss  # Already in bfloat16 since inputs were bfloat16
+        return F.mse_loss(noise_pred.float(), packed_target.float())
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()

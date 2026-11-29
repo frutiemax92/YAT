@@ -120,8 +120,8 @@ def dequantize_nf4(payload, device=None):
     packed = payload['packed']
     absmax = payload['absmax']
     if device is not None:
-        packed = packed.to(device)
-        absmax = absmax.to(device)
+        packed = packed.to(device, non_blocking=True)
+        absmax = absmax.to(device, non_blocking=True)
 
     hi = (packed >> 4) & 0x0F
     lo = packed & 0x0F
@@ -256,8 +256,8 @@ class TextEmbeddingsPrecompute(FeaturesPrecompute):
         lru_maxsize = max(256, int(getattr(self.params, 'cache_size', None) or 4096))
 
         @functools.lru_cache(maxsize=lru_maxsize)
-        def _load_cached(path):
-            return load_embedding(path, device=None)
+        def _load_raw_cached(path):
+            return torch.load(path, map_location='cpu', weights_only=True)
 
         def lookup(captions):
             embeddings = []
@@ -266,7 +266,12 @@ class TextEmbeddingsPrecompute(FeaturesPrecompute):
                 if not os.path.exists(path):
                     raise KeyError(f'no precomputed text embedding for the caption {caption!r} in {cache_dir}: '
                                    f'the dataset changed, set text_embeddings_force to encode it again')
-                embeddings.append(_load_cached(path).to(device, non_blocking=True))
+                raw = _load_raw_cached(path)
+                if isinstance(raw, dict) and raw.get('format') == 'nf4':
+                    # Keep compact 4-bit payload in RAM cache and dequantize directly on GPU
+                    embeddings.append(dequantize_nf4(raw, device=device))
+                else:
+                    embeddings.append(raw.to(device, non_blocking=True))
             return embeddings
 
         self.model.extract_embeddings = lookup

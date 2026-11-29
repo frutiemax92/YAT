@@ -510,10 +510,19 @@ class Model:
         """The all reduce DDP would do during the backward, for a model that is not wrapped in it."""
         if self.accelerator.num_processes == 1:
             return
-        gradients = [parameter.grad for parameter in self.trainable_parameters() if parameter.grad is not None]
-        for gradient in gradients:
-            torch.distributed.all_reduce(gradient)
-            gradient /= self.accelerator.num_processes
+        params = getattr(self, '_trainable_params', None) or self.trainable_parameters()
+        by_group = {}
+        for parameter in params:
+            grad = parameter.grad
+            if grad is not None:
+                by_group.setdefault((grad.device, grad.dtype), []).append(grad)
+        inv_world = 1.0 / self.accelerator.num_processes
+        for grads in by_group.values():
+            flat = torch._utils._flatten_dense_tensors(grads)
+            torch.distributed.all_reduce(flat)
+            flat.mul_(inv_world)
+            for grad, synced in zip(grads, torch._utils._unflatten_dense_tensors(flat, grads)):
+                grad.copy_(synced)
 
     def gpu_resident(self):
         """A context that has the whole model on the gpu, for the validation images."""

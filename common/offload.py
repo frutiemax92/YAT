@@ -67,6 +67,10 @@ class BlockOffload:
         # its backward. Only one block is allowed to be resident: onloading the next one releases
         # the previous one
         self.resident = set()
+        self.copy_stream = torch.cuda.Stream(device=self.device) if torch.cuda.is_available() else None
+        self._block_index = {}
+        self._last_index = None
+        self._prefetched = None  # (block, ready_event, {id(tensor): gpu_tensor})
         for block, is_offloaded in zip(blocks, offloaded):
             if not is_offloaded:
                 continue
@@ -74,8 +78,10 @@ class BlockOffload:
                 tensor.data = tensor.data.to('cpu').pin_memory()
             # keep the pinned copy around: moving back is then free instead of a device to host copy
             block._cpu_copies = {id(t): t.data for t in _frozen_tensors(block)}
+            block._frozen_list = list(_frozen_tensors(block))
             block.register_forward_pre_hook(self._onload)
             block.register_forward_hook(self._offload)
+            self._block_index[block] = len(self.offloaded)
             self.offloaded.append(block)
 
         torch.cuda.empty_cache()
@@ -83,9 +89,23 @@ class BlockOffload:
               f'weights from the cpu')
 
     def _release(self, block):
-        for tensor in _frozen_tensors(block):
+        for tensor in block._frozen_list:
             tensor.data = block._cpu_copies[id(tensor)]
         self.resident.discard(block)
+
+    def _start_prefetch(self, next_idx):
+        if self.copy_stream is None or not (0 <= next_idx < len(self.offloaded)):
+            return
+        next_block = self.offloaded[next_idx]
+        if next_block in self.resident:
+            return
+        gpu_copies = {}
+        with torch.cuda.stream(self.copy_stream):
+            for tensor in next_block._frozen_list:
+                gpu_copies[id(tensor)] = next_block._cpu_copies[id(tensor)].to(self.device, non_blocking=True)
+            ready = torch.cuda.Event()
+            ready.record(self.copy_stream)
+        self._prefetched = (next_block, ready, gpu_copies)
 
     def _onload(self, block, args, kwargs=None):
         if not self.active:
@@ -94,8 +114,28 @@ class BlockOffload:
             if other is not block:
                 self._release(other)
         self.resident.add(block)
-        for tensor in _frozen_tensors(block):
-            tensor.data = tensor.data.to(self.device, non_blocking=True)
+
+        idx = self._block_index[block]
+        current_stream = torch.cuda.current_stream(self.device) if self.copy_stream is not None else None
+
+        if self._prefetched is not None and self._prefetched[0] is block:
+            _, ready, gpu_copies = self._prefetched
+            self._prefetched = None
+            current_stream.wait_event(ready)
+            for tensor in block._frozen_list:
+                gpu_t = gpu_copies[id(tensor)]
+                gpu_t.record_stream(current_stream)
+                tensor.data = gpu_t
+        else:
+            # Direction changed or first block: drop any stale prefetch and load directly
+            self._prefetched = None
+            for tensor in block._frozen_list:
+                tensor.data = block._cpu_copies[id(tensor)].to(self.device, non_blocking=True)
+
+        # Predict next block: backward traverses in reverse order (idx == last - 1), forward goes +1
+        direction = -1 if (self._last_index is not None and idx == self._last_index - 1) else 1
+        self._last_index = idx
+        self._start_prefetch(idx + direction)
 
     def _offload(self, block, args, output, kwargs=None):
         if self.active:
@@ -108,9 +148,11 @@ class BlockOffload:
         The pinned copies are kept, so leaving the context just drops the device tensors.
         """
         self.active = False
+        self._prefetched = None
+        self._last_index = None
         for block in self.offloaded:
-            for tensor in _frozen_tensors(block):
-                tensor.data = tensor.data.to(self.device)
+            for tensor in block._frozen_list:
+                tensor.data = block._cpu_copies[id(tensor)].to(self.device, non_blocking=True)
         try:
             yield
         finally:
@@ -124,8 +166,35 @@ def offload_frozen_blocks(model, device, percentage=100.0):
     return BlockOffload(model, device, percentage)
 
 
+_PINNED_POOL = {}
+_PINNED_POOL_COUNT = 0
+_PINNED_POOL_MAX = 64
+
+
+def _acquire_pinned(size, dtype, layout):
+    global _PINNED_POOL_COUNT
+    key = (tuple(size), dtype, layout)
+    bucket = _PINNED_POOL.get(key)
+    if bucket:
+        for i, (buf, event) in enumerate(bucket):
+            if event is None or event.query():
+                bucket.pop(i)
+                _PINNED_POOL_COUNT -= 1
+                return buf
+    return torch.empty(size, dtype=dtype, layout=layout, pin_memory=True)
+
+
+def _release_pinned(buf, event):
+    global _PINNED_POOL_COUNT
+    if _PINNED_POOL_COUNT >= _PINNED_POOL_MAX:
+        return
+    key = (tuple(buf.size()), buf.dtype, buf.layout)
+    _PINNED_POOL.setdefault(key, []).append((buf, event))
+    _PINNED_POOL_COUNT += 1
+
+
 def offload_activations(min_bytes=1024 * 1024, pin_memory=True):
-    """Offload large autograd saved tensors (e.g. checkpointed block inputs) to pinned CPU memory.
+    """Offload large autograd saved tensors (e.g. checkpointed block inputs) to pooled pinned CPU memory.
 
     Only moves plain CUDA activation tensors at least `min_bytes` in size, leaving parameters,
     quantized tensor subclasses, and small tensors (biases, norms, timestep embeddings) on GPU.
@@ -138,14 +207,23 @@ def offload_activations(min_bytes=1024 * 1024, pin_memory=True):
                 or tensor.is_sparse
                 or tensor.numel() * tensor.element_size() < min_bytes):
             return (None, tensor)
-        packed = torch.empty(tensor.size(), dtype=tensor.dtype, layout=tensor.layout, pin_memory=use_pin)
-        packed.copy_(tensor)
+        if use_pin:
+            packed = _acquire_pinned(tensor.size(), tensor.dtype, tensor.layout)
+            packed.copy_(tensor, non_blocking=True)
+        else:
+            packed = torch.empty(tensor.size(), dtype=tensor.dtype, layout=tensor.layout)
+            packed.copy_(tensor)
         return (tensor.device, packed)
 
     def unpack(packed):
         device, tensor = packed
         if device is None:
             return tensor
-        return tensor.to(device, non_blocking=use_pin)
+        restored = tensor.to(device, non_blocking=use_pin)
+        if use_pin:
+            ev = torch.cuda.Event()
+            ev.record(torch.cuda.current_stream(device))
+            _release_pinned(tensor, ev)
+        return restored
 
     return torch.autograd.graph.saved_tensors_hooks(pack, unpack)
