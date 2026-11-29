@@ -108,6 +108,14 @@ def quantize_nf4(tensor, group_size=NF4_GROUP_SIZE):
     }
 
 
+@torch.compile(dynamic=True)
+def _dequantize_nf4_kernel(packed, absmax, table, group_size: int):
+    hi = (packed >> 4) & 0x0F
+    lo = packed & 0x0F
+    indices = torch.stack((hi, lo), dim=-1).reshape(-1, group_size).to(torch.long)
+    return table[indices] * absmax.to(table.dtype).unsqueeze(-1)
+
+
 def dequantize_nf4(payload, device=None):
     """Restore a blockwise 4-bit NF4 payload back to its original shape and dtype."""
     shape = tuple(payload['shape'])
@@ -123,11 +131,8 @@ def dequantize_nf4(payload, device=None):
         packed = packed.to(device, non_blocking=True)
         absmax = absmax.to(device, non_blocking=True)
 
-    hi = (packed >> 4) & 0x0F
-    lo = packed & 0x0F
-    indices = torch.stack((hi, lo), dim=-1).reshape(-1, group_size).to(torch.long)
     table = _nf4_table(packed.device, dtype)
-    values = table[indices] * absmax.to(dtype).unsqueeze(-1)
+    values = _dequantize_nf4_kernel(packed, absmax, table, group_size)
     return values.reshape(-1)[:numel].reshape(shape)
 
 

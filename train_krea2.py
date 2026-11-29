@@ -7,6 +7,7 @@ from diffusers.models.transformers.transformer_krea2 import (
     Krea2AttnProcessor,
     Krea2RMSNorm,
     Krea2SwiGLU,
+    Krea2TransformerBlock,
 )
 from diffusers.training_utils import compute_density_for_timestep_sampling
 import torch
@@ -32,6 +33,23 @@ def _fused_sigmoid_mul(hidden_states, gate):
     return hidden_states * torch.sigmoid(gate)
 
 
+@torch.compile(dynamic=True)
+def _fused_adaln_rmsnorm(x, norm_weight, eps: float, scale, shift):
+    w = (norm_weight + 1.0).to(x.dtype)
+    normed = F.rms_norm(x, (x.shape[-1],), weight=w, eps=eps)
+    return (1.0 + scale) * normed + shift
+
+
+@torch.compile(dynamic=True)
+def _fused_residual_gate(x, gate, out):
+    return x + gate * out
+
+
+@torch.compile(dynamic=True)
+def _fused_apply_rotary_emb(x, freqs_cos, freqs_sin):
+    return apply_rotary_emb(x, (freqs_cos, freqs_sin), sequence_dim=1)
+
+
 class _FastKrea2AttnProcessor(Krea2AttnProcessor):
     """Uses native FlashAttention + enable_gqa when no padding mask is needed, avoiding repeat_interleave."""
 
@@ -45,8 +63,9 @@ class _FastKrea2AttnProcessor(Krea2AttnProcessor):
         key = attn.norm_k(key)
 
         if image_rotary_emb is not None:
-            query = apply_rotary_emb(query, image_rotary_emb, sequence_dim=1)
-            key = apply_rotary_emb(key, image_rotary_emb, sequence_dim=1)
+            freqs_cos, freqs_sin = image_rotary_emb
+            query = _fused_apply_rotary_emb(query, freqs_cos, freqs_sin)
+            key = _fused_apply_rotary_emb(key, freqs_cos, freqs_sin)
 
         q = query.transpose(1, 2)
         k = key.transpose(1, 2)
@@ -93,6 +112,21 @@ def _optimize_krea2_transformer(transformer):
             return orig_attn_forward(self, hidden_states, attention_mask, image_rotary_emb, **kwargs)
         _fast_attn_forward._krea2_opt = True
         Krea2Attention.forward = _fast_attn_forward
+
+    if not getattr(Krea2TransformerBlock.forward, '_krea2_opt', False):
+        def _fast_block_forward(self, hidden_states, temb, image_rotary_emb, attention_mask=None):
+            modulation = temb.unflatten(-1, (6, -1)) + self.scale_shift_table
+            prescale, preshift, pregate, postscale, postshift, postgate = modulation.unbind(-2)
+
+            normed = _fused_adaln_rmsnorm(hidden_states, self.norm1.weight, self.norm1.eps, prescale, preshift)
+            attn_out = self.attn(normed, attention_mask=attention_mask, image_rotary_emb=image_rotary_emb)
+            hidden_states = _fused_residual_gate(hidden_states, pregate, attn_out)
+
+            normed = _fused_adaln_rmsnorm(hidden_states, self.norm2.weight, self.norm2.eps, postscale, postshift)
+            ff_out = self.ff(normed)
+            return _fused_residual_gate(hidden_states, postgate, ff_out)
+        _fast_block_forward._krea2_opt = True
+        Krea2TransformerBlock.forward = _fast_block_forward
 
     processor = _FastKrea2AttnProcessor()
     for module in transformer.modules():
@@ -199,7 +233,18 @@ class Krea2Model(Model):
             self.model.enable_gradient_checkpointing(
                 lambda module, *args: torch.utils.checkpoint.checkpoint(module.__call__, *args, use_reentrant=True))
         else:
-            self.model.enable_gradient_checkpointing()
+            # Skip gradient checkpointing on 1/3 of transformer blocks only when plenty of VRAM headroom
+            # exists (>=20 GB); on 12 GB GPUs, checkpointing all blocks keeps safe margin for long captions.
+            if params.lora_base_model_4bit and int(params.batch_size) == 1 and total_vram_gb >= 20.0:
+                for idx, block in enumerate(self.model.transformer_blocks):
+                    block._skip_checkpoint = (idx % 3) == 0
+                def _selective_ckpt(module, *args):
+                    if getattr(module, '_skip_checkpoint', False):
+                        return module(*args)
+                    return torch.utils.checkpoint.checkpoint(module, *args, use_reentrant=False)
+                self.model.enable_gradient_checkpointing(_selective_ckpt)
+            else:
+                self.model.enable_gradient_checkpointing()
         self._enable_text_fusion_checkpointing()
 
     def _enable_text_fusion_checkpointing(self):
@@ -425,6 +470,7 @@ class Krea2Model(Model):
             mode_scale=1.29,
             generator=generator)
         indices = (u * self.scheduler.config.num_train_timesteps).long().clamp(max=len(self._scheduler_timesteps) - 1)
+        indices = indices.to(device=device, non_blocking=True)
         timesteps = self._scheduler_timesteps[indices]
         sigmas = self._scheduler_sigmas[indices].view(-1, 1, 1, 1)
 

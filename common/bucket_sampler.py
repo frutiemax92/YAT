@@ -510,8 +510,14 @@ class BucketSamplerExtractFeatures(BucketSampler):
             for i in range(0, len(batch[0]), self.vae_max_batch_size):
                 end_index = min(len(batch[0]), i+self.vae_max_batch_size)
                 images = batch[0][i:end_index]
-                images = torch.stack([transform(x) for x in images]).to(
-                    dtype=target_dtype, device=self.accelerator.device, non_blocking=True)
+                images = torch.stack([transform(x) for x in images])
+                if torch.cuda.is_available() and not images.is_cuda:
+                    images = images.pin_memory()
+                images = images.to(device=self.accelerator.device, non_blocking=True)
+                if images.dtype == torch.uint8:
+                    images = images.to(dtype=target_dtype).mul_(1.0 / 127.5).sub_(1.0)
+                elif images.dtype != target_dtype:
+                    images = images.to(dtype=target_dtype)
                 if self.use_repa:
                     imgs.extend(images)
                 features = self.model.extract_latents(images)
@@ -559,8 +565,7 @@ class BucketSamplerExtractFeatures(BucketSampler):
             target_width = int(aspect_ratio[1])
             transform = transforms.Compose([
                 transforms.Resize((target_height, target_width)),
-                transforms.ToTensor(),
-                transforms.Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5)),
+                transforms.PILToTensor(),
             ])
             self._transforms[key] = transform
         return transform
@@ -949,8 +954,7 @@ class BucketSamplerDreambooth(ReferencePairedSamples, BucketSamplerExtractFeatur
             target_width = int(aspect_ratio[1])
             transform = transforms.Compose([
                 transforms.Resize((target_height, target_width)),
-                transforms.ToTensor(),
-                transforms.Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5)),
+                transforms.PILToTensor(),
             ])
             self._transforms[key] = transform
         return transform

@@ -42,6 +42,16 @@ def _fused_rotate(x, sin_full, cos_full):
     return x * cos_full + torch.cat((-b, a), -1) * sin_full
 
 
+@torch.compile(dynamic=True)
+def _fused_adaln(normed, scale, shift, dtype: torch.dtype):
+    return (normed * (1.0 + scale[:, None]) + shift[:, None]).to(dtype)
+
+
+@torch.compile(dynamic=True)
+def _fused_residual_gate(x, out, gate):
+    return x + out * gate[:, None]
+
+
 _ROPE_CACHE = {}
 
 
@@ -95,13 +105,13 @@ def enable_block_checkpointing(blocks, use_reentrant, checkpoint_predicate=None)
             # which is uint8 once it is quantized: take it from the activations instead
             shift_a, scale_a, gate_a, shift_f, scale_f, gate_f = modulation.unbind(1)
             dtype = x.dtype
-            y = (self.norm1(x) * (1 + scale_a[:, None]) + shift_a[:, None]).to(dtype)
+            y = _fused_adaln(self.norm1(x), scale_a, shift_a, dtype)
             q = self.q_norm(self.proj['q'](y).unflatten(-1, (self.heads, -1))).flatten(2)
             k = self.k_norm(self.proj['k'](y).unflatten(-1, (self.heads, -1))).flatten(2)
-            x = x + self.proj['o'](_fast_attention(q, k, self.proj['v'](y), rope, self.heads)) * gate_a[:, None]
-            y = self.norm2(x) * (1 + scale_f[:, None]) + shift_f[:, None]
-            hidden, gate = self.proj['ffn_up_gate'](y.to(dtype)).chunk(2, -1)
-            return x + self.proj['ffn_down'](_fused_situ(hidden, gate)) * gate_f[:, None]
+            x = _fused_residual_gate(x, self.proj['o'](_fast_attention(q, k, self.proj['v'](y), rope, self.heads)), gate_a)
+            y = _fused_adaln(self.norm2(x), scale_f, shift_f, dtype)
+            hidden, gate = self.proj['ffn_up_gate'](y).chunk(2, -1)
+            return _fused_residual_gate(x, self.proj['ffn_down'](_fused_situ(hidden, gate)), gate_f)
 
     class CheckpointedBlock(FastBlock):
         def __call__(self, x, *args):

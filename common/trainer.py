@@ -445,9 +445,11 @@ class Model:
         if self.params.optimizer is not None:
             self.optimizer = self._build_optimizer(params_to_optimizer)
         elif self.params.use_adamw_8bit == False:
+            adamw_kwargs = {'fused': True} if torch.cuda.is_available() else {}
             self.optimizer = torch.optim.AdamW(params_to_optimizer,
                                                 lr=params.learning_rate,
-                                                weight_decay=params.weight_decay)
+                                                weight_decay=params.weight_decay,
+                                                **adamw_kwargs)
         else:
             self.optimizer = bitsandbytes.optim.Lion8bit(params=params_to_optimizer, lr=params.learning_rate, weight_decay=params.weight_decay)
 
@@ -580,6 +582,8 @@ class Model:
             opt_cfg.setdefault('lr', self.params.learning_rate)
         if 'weight_decay' in init_params or accepts_kwargs:
             opt_cfg.setdefault('weight_decay', self.params.weight_decay)
+        if opt_cls is torch.optim.AdamW and torch.cuda.is_available():
+            opt_cfg.setdefault('fused', True)
         return opt_cls(params_to_optimizer, **opt_cfg)
 
     def _build_single_lr_scheduler(self, cfg):
@@ -816,9 +820,9 @@ class Model:
         self.initialize()
         loss_fn = torch.nn.MSELoss()
         progress_bar = tqdm.tqdm(total=params.steps, desc='Num Steps')
-        avg_loss = torch.tensor(0, device=self.accelerator.device)
-        avg_instance_loss = torch.tensor(0.0, device=self.accelerator.device)
-        avg_class_loss = torch.tensor(0.0, device=self.accelerator.device)
+        avg_loss = torch.zeros((), dtype=torch.float32, device=self.accelerator.device)
+        avg_instance_loss = torch.zeros((), dtype=torch.float32, device=self.accelerator.device)
+        avg_class_loss = torch.zeros((), dtype=torch.float32, device=self.accelerator.device)
 
         # extract empty embedding
         # the precompute pass already did it, back when the text encoder was still loaded
@@ -836,7 +840,7 @@ class Model:
                         #if self.params.use_repa:
                             #loss = loss + self.params.repa_lambda * self.repa_loss(batch)
 
-                        avg_loss = avg_loss + self.batch_backward(batch)
+                        avg_loss.add_(self.batch_backward(batch))
                     else:
                         # dreambooth: an instance batch and the class batch the sampler yields right
                         # after it make a single step, on loss = instance_loss + lambda * class_loss
@@ -868,11 +872,11 @@ class Model:
                             if not isinstance(sched, ReduceLROnPlateau):
                                 sched.step()
 
-                        self.optimizer.zero_grad()
+                        self.optimizer.zero_grad(set_to_none=True)
                 
                 if self.accelerator.sync_gradients:
                     mean_loss = self.accelerator.gather(avg_loss).mean()
-                    avg_loss = torch.tensor(0, device=self.accelerator.device)
+                    avg_loss.zero_()
 
                     loss_val = mean_loss.item()
                     if self.ema_model is not None:
@@ -905,8 +909,8 @@ class Model:
                             'train/instance_loss': self.accelerator.gather(avg_instance_loss).mean(),
                             'train/class_loss': self.accelerator.gather(avg_class_loss).mean(),
                         }
-                        avg_instance_loss = torch.tensor(0.0, device=self.accelerator.device)
-                        avg_class_loss = torch.tensor(0.0, device=self.accelerator.device)
+                        avg_instance_loss.zero_()
+                        avg_class_loss.zero_()
 
                     if self.logger != None and self.accelerator.is_main_process:
                         try:

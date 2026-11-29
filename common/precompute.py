@@ -1,8 +1,10 @@
 import gc
 import json
 import os
+import queue
 import random
 import shutil
+import threading
 
 import torch
 from tqdm import tqdm
@@ -282,14 +284,55 @@ class PrecomputedBucketSampler:
                 yield next(groups[batch_group(batches[index])])
             epoch = epoch + 1
 
+    def _pin_batch(self, batch):
+        if not torch.cuda.is_available():
+            return batch
+        pin = lambda t: t.pin_memory() if (not t.is_cuda and not t.is_pinned()) else t
+        if batch.vae_features is not None:
+            batch.vae_features = _map_tensors(batch.vae_features, pin)
+        if batch.embeddings is not None:
+            batch.embeddings = _map_tensors(batch.embeddings, pin)
+        if batch.repa_features is not None:
+            batch.repa_features = _map_tensors(batch.repa_features, pin)
+        return batch
+
     def __iter__(self):
         # a dreambooth run takes one batch of each pool in turn: an instance batch, then a class
         # batch, which is the order the dreambooth sampler produces live. The small instance pool
         # simply comes around more often, replaying the same cached features.
+        # Prefetch a few batches on a background thread and pin them in host memory so disk I/O
+        # and H2D transfers overlap with GPU compute.
         orders = [self.pool_order(pool) for pool in self.pools]
-        while True:
-            for pool, order in zip(self.pools, orders):
-                yield self.load_batch(next(order), pool)
+        q = queue.Queue(maxsize=4)
+        stop_event = threading.Event()
+
+        def _worker():
+            try:
+                while not stop_event.is_set():
+                    for pool, order in zip(self.pools, orders):
+                        if stop_event.is_set():
+                            return
+                        batch = self._pin_batch(self.load_batch(next(order), pool))
+                        while not stop_event.is_set():
+                            try:
+                                q.put((batch, None), timeout=0.5)
+                                break
+                            except queue.Full:
+                                continue
+            except BaseException as exc:
+                q.put((None, exc))
+
+        thread = threading.Thread(target=_worker, daemon=True)
+        thread.start()
+        try:
+            while True:
+                batch, exc = q.get()
+                if exc is not None:
+                    raise exc
+                yield batch
+        finally:
+            stop_event.set()
+            thread.join(timeout=2.0)
 
 
 PROMPT_EMBEDDINGS_FILE = 'prompt_embeddings.pt'
