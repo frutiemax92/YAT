@@ -670,6 +670,14 @@ class Model:
             path = self.optimizer_state_path(source)
             if not os.path.isfile(path):
                 continue
+            configured_groups = [
+                (
+                    group['lr'].item() if isinstance(group['lr'], torch.Tensor) else group['lr'],
+                    group.get('weight_decay'),
+                    isinstance(group['lr'], torch.Tensor),
+                )
+                for group in self.optimizer.param_groups
+            ]
             try:
                 self.optimizer.load_state_dict(torch.load(path, map_location='cpu'))
             except Exception as e:
@@ -677,10 +685,17 @@ class Model:
                 return
             # the saved groups carry the learning rate (and initial_lr written by any prior
             # scheduler) of the step they were saved at, which may be mid warmup or from a
-            # different lr config: the current configuration decides
-            for group in self.optimizer.param_groups:
-                group['lr'] = self.params.learning_rate
-                group['weight_decay'] = self.params.weight_decay
+            # different lr config: the current configuration decides. Keep tensor lrs (e.g.
+            # torchao optimizers) as tensors by updating in-place.
+            for group, (target_lr, target_wd, lr_is_tensor) in zip(self.optimizer.param_groups, configured_groups):
+                if isinstance(group['lr'], torch.Tensor):
+                    group['lr'].fill_(target_lr)
+                elif lr_is_tensor:
+                    group['lr'] = torch.tensor(target_lr)
+                else:
+                    group['lr'] = target_lr
+                if target_wd is not None and 'weight_decay' in group:
+                    group['weight_decay'] = target_wd
                 group.pop('initial_lr', None)
             print(f'resumed the optimizer state from {path}')
             return
