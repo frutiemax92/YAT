@@ -166,38 +166,12 @@ def offload_frozen_blocks(model, device, percentage=100.0):
     return BlockOffload(model, device, percentage)
 
 
-_PINNED_POOL = {}
-_PINNED_POOL_COUNT = 0
-_PINNED_POOL_MAX = 64
-
-
-def _acquire_pinned(size, dtype, layout):
-    global _PINNED_POOL_COUNT
-    key = (tuple(size), dtype, layout)
-    bucket = _PINNED_POOL.get(key)
-    if bucket:
-        for i, (buf, event) in enumerate(bucket):
-            if event is None or event.query():
-                bucket.pop(i)
-                _PINNED_POOL_COUNT -= 1
-                return buf
-    return torch.empty(size, dtype=dtype, layout=layout, pin_memory=True)
-
-
-def _release_pinned(buf, event):
-    global _PINNED_POOL_COUNT
-    if _PINNED_POOL_COUNT >= _PINNED_POOL_MAX:
-        return
-    key = (tuple(buf.size()), buf.dtype, buf.layout)
-    _PINNED_POOL.setdefault(key, []).append((buf, event))
-    _PINNED_POOL_COUNT += 1
-
-
 def offload_activations(min_bytes=1024 * 1024, pin_memory=True):
-    """Offload large autograd saved tensors (e.g. checkpointed block inputs) to pooled pinned CPU memory.
+    """Offload large autograd saved tensors (e.g. checkpointed block inputs) to pinned CPU memory.
 
     Only moves plain CUDA activation tensors at least `min_bytes` in size, leaving parameters,
     quantized tensor subclasses, and small tensors (biases, norms, timestep embeddings) on GPU.
+    PyTorch's CachingHostAllocator pools pinned buffers across varying sequence lengths automatically.
     """
     use_pin = pin_memory and torch.cuda.is_available()
 
@@ -207,23 +181,14 @@ def offload_activations(min_bytes=1024 * 1024, pin_memory=True):
                 or tensor.is_sparse
                 or tensor.numel() * tensor.element_size() < min_bytes):
             return (None, tensor)
-        if use_pin:
-            packed = _acquire_pinned(tensor.size(), tensor.dtype, tensor.layout)
-            packed.copy_(tensor, non_blocking=True)
-        else:
-            packed = torch.empty(tensor.size(), dtype=tensor.dtype, layout=tensor.layout)
-            packed.copy_(tensor)
+        packed = torch.empty(tensor.size(), dtype=tensor.dtype, layout=tensor.layout, pin_memory=use_pin)
+        packed.copy_(tensor, non_blocking=use_pin)
         return (tensor.device, packed)
 
     def unpack(packed):
         device, tensor = packed
         if device is None:
             return tensor
-        restored = tensor.to(device, non_blocking=use_pin)
-        if use_pin:
-            ev = torch.cuda.Event()
-            ev.record(torch.cuda.current_stream(device))
-            _release_pinned(tensor, ev)
-        return restored
+        return tensor.to(device, non_blocking=use_pin)
 
     return torch.autograd.graph.saved_tensors_hooks(pack, unpack)

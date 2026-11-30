@@ -10,6 +10,7 @@ Layout of text_embeddings_cache_dir:
     prompt_embeddings.pt    the validation prompts, memoized for pipe.encode_prompt
     ab/abcdef....pt         the embedding of one caption, named after the sha1 of the caption
 """
+import collections
 import contextlib
 import functools
 import hashlib
@@ -258,11 +259,37 @@ class TextEmbeddingsPrecompute(FeaturesPrecompute):
         """The sampler asks model.extract_embeddings for its captions: answer from the disk."""
         device = self.accelerator.device
         cache_dir = self.cache_dir
-        lru_maxsize = max(256, int(getattr(self.params, 'cache_size', None) or 4096))
+        num_procs = max(1, getattr(self.accelerator, 'num_processes', 1))
+        # Cap the in-RAM LRU cache by bytes rather than entry count: multi-layer embeddings
+        # (e.g. Krea 2, ~8-12 MB each even in 4-bit) otherwise accumulate tens of GB across ranks.
+        max_cache_bytes = (512 * 1024 * 1024) // num_procs
+        cache = collections.OrderedDict()
+        cache_bytes = 0
 
-        @functools.lru_cache(maxsize=lru_maxsize)
+        def _payload_nbytes(obj):
+            if torch.is_tensor(obj):
+                return obj.numel() * obj.element_size()
+            if isinstance(obj, dict):
+                return sum(_payload_nbytes(v) for v in obj.values())
+            if isinstance(obj, (list, tuple)):
+                return sum(_payload_nbytes(v) for v in obj)
+            return 0
+
         def _load_raw_cached(path):
-            return torch.load(path, map_location='cpu', weights_only=True)
+            nonlocal cache_bytes
+            entry = cache.get(path)
+            if entry is not None:
+                cache.move_to_end(path)
+                return entry[0]
+            raw = torch.load(path, map_location='cpu', weights_only=True)
+            nbytes = _payload_nbytes(raw)
+            if nbytes <= max_cache_bytes:
+                while cache and cache_bytes + nbytes > max_cache_bytes:
+                    _, (_, evicted_bytes) = cache.popitem(last=False)
+                    cache_bytes -= evicted_bytes
+                cache[path] = (raw, nbytes)
+                cache_bytes += nbytes
+            return raw
 
         def lookup(captions):
             embeddings = []
