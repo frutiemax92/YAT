@@ -7,3 +7,7 @@
 [submodule "fourierft"]
 	path = fourierft
 	url = https://github.com/frutiemax92/fourierft.git
+[submodule "peft"]
+	path = peft
+	url = https://github.com/frutiemax92/peft.git
+	branch = feature_monarch

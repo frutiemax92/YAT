@@ -14,7 +14,7 @@ tensorboard
 boto3
 bitsandbytes
 torchao
-peft
+-e ./peft
 timm
 spacy
 SentencePiece
