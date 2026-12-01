@@ -1,6 +1,7 @@
 import argparse
 from diffusers.pipelines.pixart_alpha.pipeline_pixart_alpha import ASPECT_RATIO_512_BIN, ASPECT_RATIO_1024_BIN
 from diffusers import Krea2Transformer2DModel, Krea2Pipeline, FlowMatchEulerDiscreteScheduler, BitsAndBytesConfig
+from diffusers.pipelines.krea2.pipeline_krea2 import calculate_shift
 from diffusers.models.embeddings import apply_rotary_emb
 from diffusers.models.transformers.transformer_krea2 import (
     Krea2Attention,
@@ -211,8 +212,6 @@ class Krea2Model(Model):
         device = self.accelerator.device
         self._latents_mean = torch.tensor(self.pipe.vae.config.latents_mean, device=device, dtype=torch.bfloat16).view(1, -1, 1, 1)
         self._latents_std = torch.tensor(self.pipe.vae.config.latents_std, device=device, dtype=torch.bfloat16).view(1, -1, 1, 1)
-        self._scheduler_sigmas = self.scheduler.sigmas.to(device=device, dtype=torch.bfloat16)
-        self._scheduler_timesteps = self.scheduler.timesteps.to(device=device)
 
         total_vram_gb = torch.cuda.get_device_properties(self.accelerator.process_index).total_memory / (1024 ** 3)
         max_res = max(params.aspect_ratios) if params.aspect_ratios else 1024
@@ -428,6 +427,19 @@ class Krea2Model(Model):
         longest = max(emb.shape[0] for emb in embeddings)
         return min(self.max_sequence_length, ((longest + 7) // 8) * 8)
 
+    def _timestep_shift_mu(self, image_seq_len: int) -> float:
+        """Resolution-aware exponential shift `mu`, matching Krea2Pipeline's inference schedule."""
+        if getattr(self.pipe.config, 'is_distilled', False):
+            return 1.15
+        cfg = self.scheduler.config
+        return calculate_shift(
+            image_seq_len,
+            cfg.get("base_image_seq_len", 256),
+            cfg.get("max_image_seq_len", 6400),
+            cfg.get("base_shift", 0.5),
+            cfg.get("max_shift", 1.15),
+        )
+
     def optimize(self, ratio, latents, embeddings, repa_tokens, generator: torch.Generator = None):
         params = self.params
         batch_size = params.batch_size
@@ -459,8 +471,16 @@ class Krea2Model(Model):
             prompt_embeds = torch.stack(padded_embeds).to(device=device, dtype=torch.bfloat16, non_blocking=True)
             encoder_attention_mask = None if all_valid else torch.stack(masks).to(device=device, non_blocking=True)
 
-        latents = latents.to(device=device, dtype=torch.bfloat16, non_blocking=True)
-        noise = randn_tensor(latents.shape, device=device, dtype=torch.bfloat16, generator=generator)
+        latents = latents.to(device=device, dtype=torch.float32, non_blocking=True)
+        noise = randn_tensor(latents.shape, device=device, dtype=torch.float32, generator=generator)
+
+        num_channels_latents = latents.shape[1]
+        latent_height = latents.shape[2]
+        latent_width = latents.shape[3]
+        patch_size = self.pipe.patch_size
+        grid_height = latent_height // patch_size
+        grid_width = latent_width // patch_size
+        image_seq_len = grid_height * grid_width
 
         u = compute_density_for_timestep_sampling(
             'logit_normal',
@@ -469,29 +489,22 @@ class Krea2Model(Model):
             logit_std=1.0,
             mode_scale=1.29,
             generator=generator)
-        indices = (u * self.scheduler.config.num_train_timesteps).long().clamp(max=len(self._scheduler_timesteps) - 1)
-        indices = indices.to(device=device, non_blocking=True)
-        timesteps = self._scheduler_timesteps[indices]
-        sigmas = self._scheduler_sigmas[indices].view(-1, 1, 1, 1)
+        u = u.clamp(1e-4, 1.0 - 1e-4).to(device=device, dtype=torch.float32, non_blocking=True)
+        mu = self._timestep_shift_mu(image_seq_len)
+        sigmas = self.scheduler.time_shift(mu, 1.0, u)
+        sigmas_4d = sigmas.view(-1, 1, 1, 1)
 
-        noisy_model_input = (1.0 - sigmas) * latents + sigmas * noise
+        noisy_model_input = ((1.0 - sigmas_4d) * latents + sigmas_4d * noise).to(dtype=torch.bfloat16)
         target = noise - latents
 
         # pack the spatial latents into the sequence-of-patches layout the transformer expects
-        num_channels_latents = latents.shape[1]
-        latent_height = latents.shape[2]
-        latent_width = latents.shape[3]
-        patch_size = self.pipe.patch_size
-
         packed_noisy_model_input = self.pipe._pack_latents(noisy_model_input, batch_size, num_channels_latents, latent_height, latent_width)
         packed_target = self.pipe._pack_latents(target, batch_size, num_channels_latents, latent_height, latent_width)
 
-        grid_height = latent_height // patch_size
-        grid_width = latent_width // patch_size
         position_ids = self.pipe.prepare_position_ids(prompt_embeds.shape[1], grid_height, grid_width, device)
 
         # flow-matching time in [0, 1], matching the pipeline's own convention
-        timestep = (timesteps / self.scheduler.config.num_train_timesteps).to(dtype=packed_noisy_model_input.dtype)
+        timestep = sigmas.to(dtype=packed_noisy_model_input.dtype)
 
         # Keep everything in bfloat16
         noise_pred = self.model(
@@ -502,7 +515,7 @@ class Krea2Model(Model):
             encoder_attention_mask=encoder_attention_mask
         ).sample
 
-        return F.mse_loss(noise_pred.float(), packed_target.float())
+        return F.mse_loss(noise_pred.float(), packed_target)
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
