@@ -22,6 +22,7 @@ import tarfile
 import torch
 from tqdm import tqdm
 
+from common.bucket_sampler import scan_image_folder
 from common.precompute import FeaturesPrecompute, PromptEmbeddingCache
 
 PROMPT_EMBEDDINGS_FILE = 'prompt_embeddings.pt'
@@ -147,11 +148,18 @@ def load_embedding(path, device=None):
 
 @functools.lru_cache(maxsize=4)
 def read_captions(shard_paths):
-    """Every distinct caption of the shards, sorted. Only the .txt members of the tars are read."""
+    """Every distinct caption of the shards or image folders, sorted."""
     captions = set()
     for path in shard_paths:
         if not os.path.exists(path):
             print(f'[Warning] {path} does not exist, its captions are skipped')
+            continue
+        if os.path.isdir(path):
+            for _, _, txt_path in scan_image_folder(path):
+                if txt_path is None:
+                    continue
+                with open(txt_path, 'r', encoding='utf-8') as f:
+                    captions.add(f.read())
             continue
         with tarfile.open(path) as tar:
             for member in tar:

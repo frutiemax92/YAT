@@ -32,6 +32,8 @@ def flush():
     gc.collect()
     torch.cuda.empty_cache()
 
+IMAGE_EXTENSIONS = ('.jpg', '.jpeg', '.png', '.webp')
+
 def has_image(elem):
     return any(extension in elem for extension in ('jpg', 'jpeg', 'png', 'webp'))
 
@@ -41,6 +43,47 @@ def decode_image(elem):
         if extension in elem.keys():
             return elem[extension]
     raise KeyError(f'no image in the sample {elem.get("__key__")}, only {sorted(elem.keys())}')
+
+def scan_image_folder(folder_path):
+    """Return sorted (key, image_path, txt_path_or_None) tuples for all images in folder_path."""
+    samples = []
+    for root, dirs, files in os.walk(folder_path):
+        dirs.sort()
+        files_set = set(files)
+        files_lower = {f.lower(): f for f in files}
+        for filename in sorted(files):
+            stem, ext = os.path.splitext(filename)
+            if ext.lower() not in IMAGE_EXTENSIONS:
+                continue
+            image_path = os.path.join(root, filename)
+            txt_name = stem + '.txt'
+            if txt_name in files_set:
+                txt_path = os.path.join(root, txt_name)
+            elif txt_name.lower() in files_lower:
+                txt_path = os.path.join(root, files_lower[txt_name.lower()])
+            else:
+                txt_path = None
+            rel_stem = os.path.splitext(os.path.relpath(image_path, folder_path))[0]
+            key = rel_stem.replace(os.sep, '/')
+            samples.append((key, image_path, txt_path))
+    return samples
+
+def iter_image_folder(folder_path, rng=None):
+    """Yield webdataset-shaped dicts {'__key__', <ext>, 'txt'} from a folder of images and captions."""
+    samples = scan_image_folder(folder_path)
+    if not samples:
+        raise RuntimeError(f'no images found in {folder_path}')
+    if rng is not None:
+        rng.shuffle(samples)
+    for key, image_path, txt_path in samples:
+        ext = os.path.splitext(image_path)[1].lstrip('.').lower()
+        with Image.open(image_path) as img:
+            image = img.convert('RGB')
+        elem = {'__key__': key, ext: image}
+        if txt_path is not None:
+            with open(txt_path, 'r', encoding='utf-8') as f:
+                elem['txt'] = f.read()
+        yield elem
 
 class Batch:
     def __init__(self):
@@ -110,6 +153,7 @@ class BucketSampler:
         # the precompute pass of a whole dataset reads every shard once, in order, then stops
         self.sequential_shards = False
         self.next_shard = 0
+        self._folder_pass = 0
 
         def local_file_getter(process_index : int, to_train : mp.Queue, to_remove : mp.Queue):
             """Hands out the local shards one at a time, and never deletes them.
@@ -214,10 +258,23 @@ class BucketSampler:
             return torch.load(io.BytesIO(value), map_location="cpu")
         elif key.endswith("txt"):
             return value.decode("utf-8")
-        elif key in (".jpg", ".jpeg", ".png"):
+        elif key in (".jpg", ".jpeg", ".png", ".webp"):
             return Image.open(io.BytesIO(value)).convert("RGB")
         else:
             return value
+
+    def open_shard(self, local_shard_path, filter_images=True):
+        if os.path.isdir(local_shard_path):
+            rng = random.Random(self.seed + self.process_index + self._folder_pass * 1000003)
+            self._folder_pass += 1
+            return iter_image_folder(local_shard_path, rng=rng)
+        dataset = wds.WebDataset(local_shard_path, shardshuffle=True, nodesplitter=None, workersplitter=None)
+        if filter_images:
+            # a tar can carry a stray text file next to the pairs (a prompt list, a readme). It is
+            # dropped before the shuffle, so that every rank sees the same number of elements:
+            # the ranks gather in lockstep and one that skips late would hang the others
+            dataset = dataset.select(has_image)
+        return dataset.shuffle(1000).decode(self.pt_decoder)
     
     def add_bucket(self, ratio):
         self.buckets[ratio] = deque(maxlen=self.batch_size)
@@ -425,15 +482,7 @@ class BucketSampler:
             if local_shard_path is None:
                 break
 
-            dataset = (
-                wds.WebDataset(local_shard_path, shardshuffle=True, nodesplitter=None, workersplitter=None)
-                # a tar can carry a stray text file next to the pairs (a prompt list, a readme). It is
-                # dropped before the shuffle, so that every rank sees the same number of elements:
-                # the ranks gather in lockstep and one that skips late would hang the others
-                .select(has_image)
-                .shuffle(1000)
-                .decode(self.pt_decoder)
-            )
+            dataset = self.open_shard(local_shard_path, filter_images=True)
             self.begin_shard()
 
             for elem in self._prefetch_iter(dataset):
@@ -862,11 +911,7 @@ class BucketSamplerDreambooth(ReferencePairedSamples, BucketSamplerExtractFeatur
         # the pairing belongs to this stream, and nothing of it survives one shard
         pairing = self.new_pairing()
         for local_shard_path in shard_paths:
-            dataset = (
-                wds.WebDataset(local_shard_path, shardshuffle=True, nodesplitter=None, workersplitter=None)
-                .shuffle(1000)
-                .decode(self.pt_decoder)
-            )
+            dataset = self.open_shard(local_shard_path, filter_images=False)
             if pairing != None:
                 pairing.clear()
 
@@ -998,11 +1043,7 @@ def dual_gpu_bucket_sampler_iter(self):
             # this will wait for a valid shard path
             local_shard_path = self.get_local_shard_path(to_train)
 
-            dataset = (
-                wds.WebDataset(local_shard_path, shardshuffle=True, nodesplitter=None, workersplitter=None)
-                .shuffle(1000)
-                .decode(self.pt_decoder)
-            )
+            dataset = self.open_shard(local_shard_path, filter_images=False)
             
             for elem in dataset:
                 self.process_element(elem)

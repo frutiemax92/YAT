@@ -244,7 +244,7 @@ class TrainingParameters:
             self.huggingface_dataset_repo = yaml_root['huggingface_dataset_repo']
         
         # option with the shards download locally (the most stable)
-        # entries can be tar files or folders; a folder is searched recursively for its .tar shards
+        # entries can be tar files, folders of .tar shards (searched recursively), or folders of images and captions
         self.local_shard_paths = None
         if 'local_shard_paths' in yaml_root.keys():
             entries = yaml_root['local_shard_paths']
@@ -255,8 +255,12 @@ class TrainingParameters:
                 entry = os.path.expanduser(str(entry))
                 if os.path.isdir(entry):
                     found = sorted(glob.glob(os.path.join(glob.escape(entry), '**', '*.tar'), recursive=True))
-                    print(f'{entry}: found {len(found)} shards')
-                    self.local_shard_paths.extend(found)
+                    if found:
+                        print(f'{entry}: found {len(found)} shards')
+                        self.local_shard_paths.extend(found)
+                    else:
+                        print(f'{entry}: using as image/caption folder')
+                        self.local_shard_paths.append(entry)
                 else:
                     self.local_shard_paths.append(entry)
         self.use_adamw_8bit  = 'use_adamw_8bit' in yaml_root.keys()
