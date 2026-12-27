@@ -128,6 +128,28 @@ def enable_block_checkpointing(blocks, use_reentrant, checkpoint_predicate=None)
         block.__class__ = CheckpointedBlock if should_ckpt else FastBlock
 
 
+def compute_anchor_weights(sigmas, anchor_cfg):
+    """Per-sample (data_weight, anchor_weight) for low-sigma base-model anchoring.
+
+    `sigmas` is a 1D or broadcastable tensor of noise levels in [0, 1]. Below `sigma_threshold` the
+    anchor weight smoothly ramps from 0 to `weight` over `transition_width` (cubic smoothstep) while
+    the dataset loss weight ramps down from 1 to `data_weight_floor`. Above the ramp, `anchor_weight`
+    is identically 0 so the base-model forward pass can be skipped.
+    """
+    sigmas_1d = sigmas.reshape(-1).float()
+    threshold = anchor_cfg['sigma_threshold']
+    width = anchor_cfg['transition_width']
+    if width <= 0.0:
+        alpha = (sigmas_1d < threshold).to(sigmas_1d.dtype)
+    else:
+        high = threshold + 0.5 * width
+        t = ((high - sigmas_1d) / width).clamp(0.0, 1.0)
+        alpha = t * t * (3.0 - 2.0 * t)
+    data_weight = 1.0 - (1.0 - anchor_cfg['data_weight_floor']) * alpha
+    anchor_weight = anchor_cfg['weight'] * alpha
+    return data_weight, anchor_weight
+
+
 class MossImageModel(Model):
     def __init__(self, params : TrainingParameters):
         super().__init__(params)
@@ -247,6 +269,8 @@ class MossImageModel(Model):
     def initialize(self):
         super().initialize()
         self.pipe.transformer = self.accelerator.unwrap_model(self.model)
+        if self.params.base_model_anchor is not None and not hasattr(self.pipe.transformer, 'disable_adapter'):
+            raise ValueError('base_model_anchor requires a PEFT adapter (with disable_adapter)')
 
     def format_embeddings(self, embeds):
         pass
@@ -402,7 +426,28 @@ class MossImageModel(Model):
             encoder_attention_mask=encoder_attention_mask,
         ).sample
 
-        return torch.nn.functional.mse_loss(noise_pred.float(), target)
+        anchor_cfg = params.base_model_anchor
+        if anchor_cfg is None:
+            return torch.nn.functional.mse_loss(noise_pred.float(), target)
+
+        data_weight, anchor_weight = compute_anchor_weights(sigmas, anchor_cfg)
+        pred_f32 = noise_pred.float()
+        per_sample_data_loss = (pred_f32 - target).pow(2).mean(dim=(1, 2, 3))
+        total_loss = data_weight * per_sample_data_loss
+
+        if anchor_weight.max().item() > 0.0:
+            unwrapped = self.accelerator.unwrap_model(self.model)
+            with torch.no_grad(), unwrapped.disable_adapter():
+                base_pred = unwrapped(
+                    hidden_states=noisy_model_input.to(torch.bfloat16),
+                    timestep=timesteps.float(),
+                    encoder_hidden_states=prompt_embeds,
+                    encoder_attention_mask=encoder_attention_mask,
+                ).sample.float()
+            per_sample_anchor_loss = (pred_f32 - base_pred).pow(2).mean(dim=(1, 2, 3))
+            total_loss = total_loss + anchor_weight * per_sample_anchor_loss
+
+        return total_loss.mean()
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()

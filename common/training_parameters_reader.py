@@ -76,6 +76,8 @@ class TrainingParameters:
         self.lr_scheduler = None
         # averaged model (EMA / SWA) config, as the raw content of the `averaged_model` section of the yaml
         self.averaged_model = None
+        # low-sigma base-model velocity anchoring (distills back to the frozen base model at low noise)
+        self.base_model_anchor = None
 
         # low vram
         self.low_vram = None
@@ -300,6 +302,30 @@ class TrainingParameters:
         averaged_model_root = typed_root.get('averaged_model')
         if averaged_model_root:
             self.averaged_model = dict(averaged_model_root)
+
+        anchor_root = typed_root.get('base_model_anchor')
+        if anchor_root is not None:
+            if not isinstance(anchor_root, dict):
+                raise ValueError('base_model_anchor must be a mapping')
+            if bool(anchor_root.get('enabled', True)):
+                sigma_threshold = float(anchor_root.get('sigma_threshold', 0.68))
+                transition_width = float(anchor_root.get('transition_width', 0.15))
+                weight = float(anchor_root.get('weight', 1.0))
+                data_weight_floor = float(anchor_root.get('data_weight_floor', 0.0))
+                if not 0.0 <= sigma_threshold <= 1.0:
+                    raise ValueError('base_model_anchor.sigma_threshold must be between 0 and 1')
+                if transition_width < 0.0:
+                    raise ValueError('base_model_anchor.transition_width must be >= 0')
+                if weight < 0.0:
+                    raise ValueError('base_model_anchor.weight must be >= 0')
+                if not 0.0 <= data_weight_floor <= 1.0:
+                    raise ValueError('base_model_anchor.data_weight_floor must be between 0 and 1')
+                self.base_model_anchor = {
+                    'sigma_threshold': sigma_threshold,
+                    'transition_width': transition_width,
+                    'weight': weight,
+                    'data_weight_floor': data_weight_floor,
+                }
 
         peft_root = typed_root.get('peft')
         if peft_root:
